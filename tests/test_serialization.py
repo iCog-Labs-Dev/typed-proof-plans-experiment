@@ -1,7 +1,15 @@
 import pytest
 
 from tpps.core.evidence import Evidence, Formal, Reviewed
-from tpps.core.plan import Layer, MethodInstance, Plan, Provenance, Role, StmtNode
+from tpps.core.plan import (
+    Layer,
+    MethodInstance,
+    Plan,
+    Provenance,
+    Role,
+    StmtNode,
+    TransformRecord,
+)
 from tpps.core.serialization import (
     SERIALIZATION_VERSION,
     SerializationError,
@@ -10,6 +18,7 @@ from tpps.core.serialization import (
     structural_diff,
 )
 from tpps.core.stmt import App, Binder, Const, CtxEntry, Shape, Stmt, Var
+from tpps.domains.rewriting import mm2_step, plan_c_rules
 
 
 def _plan() -> Plan:
@@ -50,7 +59,16 @@ def _plan() -> Plan:
         layer=Layer.COMMITTED,
         provenance=Provenance(producing_attempt="attempt-2"),
     ))
+    plan.transforms.append(TransformRecord(
+        "cast-1", "Bypass", "premise", "conclusion", ("obligation",),
+        Provenance(producing_attempt="attempt-cast"),
+    ))
     plan.roles.append(Role("premise", "Invariant", "finite state"))
+    plan.metadata = {
+        "mm2_rules": plan_c_rules(),
+        "active_domain": frozenset({Const("S0")}),
+        "initial_state": {Shape("Seed", (Const("S0"),))},
+    }
     return plan
 
 
@@ -60,7 +78,22 @@ def test_plan_round_trip_preserves_structure_and_metadata():
     assert structural_diff(original, restored) == []
     assert restored.insts["instance"].premises == ["premise"]
     assert restored.insts["instance"].obligations == ["obligation"]
+    assert len(restored.transforms) == 1
+    assert restored.transforms[0].id == "cast-1"
     assert restored.roles == [Role("premise", "Invariant", "finite state")]
+    assert restored.metadata == original.metadata
+    before = frozenset({
+        Shape("LeaseActive", (Const("p"), Const("m"), Const("l"))),
+        Shape("LeaseExpiry", (Const("p"), Const("l"), Const("10"))),
+        Shape("Now", (Const("20"),)),
+    })
+    substitution = {
+        "p": Const("p"), "m": Const("m"), "l": Const("l"),
+        "t": Const("10"), "t_now": Const("20"),
+    }
+    original_next = mm2_step(before, original.metadata["mm2_rules"][0], substitution)
+    restored_next = mm2_step(before, restored.metadata["mm2_rules"][0], substitution)
+    assert restored_next == original_next
 
 
 def test_encoding_is_versioned_and_deterministic():

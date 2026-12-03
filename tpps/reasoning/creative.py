@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from tpps.core.plan import Plan
-from tpps.core.stmt import App, BVar, Const, Shape, Term, Var, apply_subst, unify_exact
+from tpps.core.stmt import App, BVar, Binder, Const, Shape, Term, Var, apply_subst, unify_exact
 
 
 # PLN annotation quarantined from evidence aggregation.
@@ -23,42 +23,12 @@ class PlnAnnotation:
 
 # --- Abduction ---
 
-CRITIC_CLASSES = ("missing lemma", "missing library entry", "bad decomposition",
-                  "impossible branch", "overstrong target", "representation mismatch",
-                  "auxiliary-construction request")
-
-
-@dataclass(frozen=True)
-class TypedResidual:
-    """Canonical residual type for abduction results."""
-    shape: Shape
-    origin_schema: str  # schema whose premise could not be produced
-    context: str = ""
-
-    @property
-    def producer_schema(self) -> str:
-        """Alias used by some docs/plans; canonical field remains origin_schema."""
-        return self.origin_schema
-
-
-def backward_chain(target: Shape, conclusion_index: list[tuple[str, Shape]],
-                   known_heads: set[str], plan_heads: set[str]) -> list[TypedResidual]:
-    """One backward-chaining step: instantiate premises via schema conclusions.
-
-    Premise shapes producible by nothing and absent from the plan become
-    typed abductive residuals.
-    """
-    residuals = []
-    producers = {sid for sid, concl in conclusion_index
-                 if unify_exact(concl.term(), target.term()) is not None}
-    for sid, concl in conclusion_index:
-        if sid not in producers:
-            continue
-        for prem in _premises_of(sid):
-            if prem.head not in known_heads and prem.head not in plan_heads:
-                residuals.append(TypedResidual(prem, sid))
-    return residuals
-
+from .backward_chain import (
+    CRITIC_CLASSES,
+    TypedResidual,
+    backward_chain,
+    classify_residual,
+)
 
 # Premise table, extended by domain modules at import time.
 PREMISE_TABLE: dict[str, list[Shape]] = {}
@@ -66,24 +36,6 @@ PREMISE_TABLE: dict[str, list[Shape]] = {}
 
 def _premises_of(schema_id: str) -> list[Shape]:
     return PREMISE_TABLE.get(schema_id, [])
-
-
-def classify_residual(residual: TypedResidual, hint: str = "") -> str:
-    """Critic classification into the seven fixed classes."""
-    h = (hint + " " + residual.shape.head).lower()
-    if "librar" in h or "generaliz" in h:
-        return "missing library entry"
-    if "decompos" in h:
-        return "bad decomposition"
-    if "impossible" in h or "refut" in h:
-        return "impossible branch"
-    if "overstrong" in h:
-        return "overstrong target"
-    if "represent" in h or "mismatch" in h:
-        return "representation mismatch"
-    if "auxiliar" in h or "construction" in h:
-        return "auxiliary-construction request"
-    return "missing lemma"
 
 
 # --- Analogy: align + anti-unify + score ---
@@ -107,49 +59,93 @@ def align_by_schema(plan_a: Plan, plan_b: Plan) -> Alignment:
     return Alignment(tuple(pairs), score=float(len(pairs)))
 
 
-_counter = [0]
+class _AntiUnifier:
+    """Per-call first-order least-general generalizer with shared-pair memoization."""
 
+    def __init__(
+        self,
+        prefix: str = "?U",
+        reserved_names: set[str] | None = None,
+    ) -> None:
+        self._prefix = prefix
+        self._idx = 0
+        self._reserved_names = set(reserved_names or ())
+        self._memo: dict[tuple[Term, Term], Var] = {}
+        self.sa: dict[str, Term] = {}
+        self.sb: dict[str, Term] = {}
 
-def _fresh_hole(prefix: str = "?U") -> Var:
-    _counter[0] += 1
-    return Var(f"{prefix}{_counter[0]}")
+    def _fresh_hole(self, a: Term, b: Term) -> Var:
+        key = (a, b)
+        existing = self._memo.get(key)
+        if existing is not None:
+            return existing
+        while True:
+            self._idx += 1
+            name = f"{self._prefix}{self._idx}"
+            if name not in self._reserved_names:
+                self._reserved_names.add(name)
+                break
+        hole = Var(name)
+        self._memo[key] = hole
+        self.sa[hole.name] = a
+        self.sb[hole.name] = b
+        return hole
+
+    def unify_terms(self, a: Term, b: Term) -> Term:
+        if a == b:
+            return a
+        if (isinstance(a, App) and isinstance(b, App)
+                and a.head == b.head and len(a.args) == len(b.args)):
+            args = tuple(self.unify_terms(x, y) for x, y in zip(a.args, b.args))
+            return App(a.head, args)
+        if (isinstance(a, Binder) and isinstance(b, Binder)
+                and a.kind == b.kind and a.body is not None and b.body is not None):
+            return Binder(a.kind, self.unify_terms(a.body, b.body))
+        return self._fresh_hole(a, b)
 
 
 def anti_unify(a: Term, b: Term) -> tuple[Term, dict, dict]:
     """Least-general generalization; genuinely-different heads stay free
-    variables: never silently guess a completion."""
-    if a == b:
-        return a, {}, {}
-    if isinstance(a, Var) or isinstance(b, Var):
-        hole = _fresh_hole()
-        sa = {a.name: hole} if isinstance(a, Var) else {}
-        sb = {b.name: hole} if isinstance(b, Var) else {}
-        if not isinstance(a, Var):
-            sa = {"?keep_a": a}
-        if not isinstance(b, Var):
-            sb = {"?keep_b": b}
-        return hole, sa, sb
-    if isinstance(a, App) and isinstance(b, App) and a.head == b.head \
-            and len(a.args) == len(b.args):
-        args, sa, sb = [], {}, {}
-        for x, y in zip(a.args, b.args):
-            g, s1, s2 = anti_unify(x, y)
-            args.append(g)
-            sa.update(s1)
-            sb.update(s2)
-        return App(a.head, tuple(args)), sa, sb
-    if isinstance(a, (Const, BVar)) or isinstance(b, (Const, BVar)):
-        hole = _fresh_hole()
-        return hole, {"?A": a}, {"?B": b}
-    hole = _fresh_hole()
-    return hole, {"?A": a}, {"?B": b}
+    variables mapped cleanly by hole name in both substitutions."""
+    au = _AntiUnifier(reserved_names=_variable_names(a) | _variable_names(b))
+    lgg = au.unify_terms(a, b)
+    return lgg, au.sa, au.sb
+
+
+def _variable_names(term: Term) -> set[str]:
+    if isinstance(term, Var):
+        return {term.name}
+    if isinstance(term, App):
+        return set().union(*(_variable_names(arg) for arg in term.args))
+    if isinstance(term, Binder) and term.body is not None:
+        return _variable_names(term.body)
+    return set()
 
 
 def anti_unify_shapes(a: Shape, b: Shape) -> tuple[Shape, dict, dict]:
-    g, sa, sb = anti_unify(a.term(), b.term())
-    head = g.head if isinstance(g, App) else "?U"
-    args = g.args if isinstance(g, App) else ()
-    return Shape(head, args, regime=a.regime or b.regime), sa, sb
+    """Generalize shape arguments while preserving their typed outer signature.
+
+    ``Shape.head``, ``sort``, and ``regime`` are not substitution positions, so
+    disagreements in those fields cannot be represented by this shape language.
+    Reject them rather than returning a purported generalization that cannot
+    instantiate back to either input.
+    """
+    if a.head != b.head:
+        raise ValueError(f"cannot generalize differing shape heads: {a.head!r}, {b.head!r}")
+    if a.sort != b.sort:
+        raise ValueError(f"cannot generalize differing shape sorts: {a.sort!r}, {b.sort!r}")
+    if a.regime != b.regime:
+        raise ValueError(
+            f"cannot generalize differing shape regimes: {a.regime!r}, {b.regime!r}")
+    if len(a.args) != len(b.args):
+        raise ValueError(
+            f"cannot generalize shape arities {len(a.args)} and {len(b.args)}")
+
+    left_names = set().union(*(_variable_names(arg) for arg in a.args))
+    right_names = set().union(*(_variable_names(arg) for arg in b.args))
+    au = _AntiUnifier(reserved_names=left_names | right_names)
+    args = tuple(au.unify_terms(left, right) for left, right in zip(a.args, b.args))
+    return Shape(a.head, args, regime=a.regime, sort=a.sort), au.sa, au.sb
 
 
 def score_alignment(compression_gain: float, schema_complexity: float,
