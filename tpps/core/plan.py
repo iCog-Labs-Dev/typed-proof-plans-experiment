@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 from .evidence import BOTTOM, Evidence
 from .stmt import Shape, Stmt
@@ -42,6 +43,16 @@ class Role:
     annotation: str = ""
 
 
+@dataclass(frozen=True)
+class TransformRecord:
+    id: str
+    kind: str
+    source: str
+    target: str
+    obligations: tuple[str, ...] = ()
+    provenance: Provenance = field(default_factory=Provenance)
+
+
 @dataclass
 class MethodInstance:
     id: str
@@ -60,7 +71,10 @@ class Plan:
         self.id = plan_id
         self.stmts: dict[str, StmtNode] = {}
         self.insts: dict[str, MethodInstance] = {}
+        self.transforms: list[TransformRecord] = []
         self.roles: list[Role] = []
+        # Serializable domain data (MM2 rules, active domain, and initial state).
+        self.metadata: dict[str, Any] = {}
 
     # -- construction --
     def add_stmt(self, node: StmtNode) -> StmtNode:
@@ -83,6 +97,17 @@ class Plan:
     def graph_errors(self) -> list[str]:
         """Return deterministic structural errors without mutating the plan."""
         errors: list[str] = []
+        for transform in self.transforms:
+            for name, node_id in (("source", transform.source),
+                                  ("target", transform.target),
+                                  *[(f"obligation[{i}]", obligation)
+                                    for i, obligation
+                                    in enumerate(transform.obligations)]):
+                if node_id not in self.stmts:
+                    errors.append(
+                        f"transform {transform.id!r} {name} {node_id!r} "
+                        "does not reference a statement"
+                    )
         for inst_id in sorted(self.insts):
             inst = self.insts[inst_id]
             if inst.conclusion not in self.stmts:
@@ -117,6 +142,10 @@ class Plan:
                 if inst.conclusion == cur and inst.layer is Layer.COMMITTED:
                     stack.extend(inst.premises)
                     stack.extend(inst.obligations)
+            for tr in self.transforms:
+                if tr.target == cur:
+                    stack.append(tr.source)
+                    stack.extend(tr.obligations)
         return seen
 
     def committed_cycle(self) -> list[str] | None:
